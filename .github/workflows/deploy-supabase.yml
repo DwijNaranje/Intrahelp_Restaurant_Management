@@ -1,0 +1,692 @@
+name: Deploy Supabase (Migrations v5–v6 & Edge Functions)
+
+# Manual deployment only — never auto-deploys on pushes or pull requests.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run only (inspect live migration & function status without modifying Supabase)'
+        required: false
+        default: false
+        type: boolean
+
+# Least-privilege defaults; secrets are never exposed to pull requests.
+permissions: {}
+
+# Prevent concurrent deployments from racing on database migrations.
+concurrency:
+  group: supabase-spice-garden-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy-supabase:
+    name: Deploy Migrations (v5 -> v6) & Edge Functions
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@1d0ffb69b32751554a37c16629c36214316ef35b # v4.2.0
+        with:
+          node-version: '20'
+
+      - name: Pre-flight validation (secrets, files, config.toml & SQL safety)
+        id: preflight
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+        run: |
+          node <<'EOF'
+          const fs = require('node:fs');
+
+          const token = (process.env.SUPABASE_ACCESS_TOKEN || '').trim();
+          const projectRef = (process.env.SUPABASE_PROJECT_REF || '').trim();
+
+          if (!token) {
+            console.error('ERROR: Missing GitHub Actions secret SUPABASE_ACCESS_TOKEN.');
+            process.exit(1);
+          }
+          if (!projectRef || !/^[a-z0-9]{15,32}$/.test(projectRef)) {
+            console.error('ERROR: Missing or malformed GitHub Actions secret SUPABASE_PROJECT_REF (expected 20-char lowercase alphanumeric Supabase project ref).');
+            process.exit(1);
+          }
+
+          const requiredFiles = [
+            'supabase/migrations/20261128_v5_staff_pin_auth_fix.sql',
+            'supabase/migrations/20261128_v6_owner_auth_and_recovery_hardening.sql',
+            'supabase/config.toml',
+            'supabase/functions/owner-auth/index.ts',
+            'supabase/functions/staff-pin-login/index.ts',
+            'supabase/functions/manage-staff-credentials/index.ts',
+          ];
+
+          for (const filePath of requiredFiles) {
+            if (!fs.existsSync(filePath)) {
+              console.error(`ERROR: Required file not found: ${filePath}`);
+              process.exit(1);
+            }
+            const content = fs.readFileSync(filePath, 'utf8').trim();
+            if (!content) {
+              console.error(`ERROR: Required file is empty: ${filePath}`);
+              process.exit(1);
+            }
+          }
+
+          // Verify supabase/config.toml preserves verify_jwt = false for all three functions
+          const configToml = fs.readFileSync('supabase/config.toml', 'utf8');
+          const requiredFnSlugs = [
+            'owner-auth',
+            'staff-pin-login',
+            'manage-staff-credentials',
+          ];
+
+          for (const slug of requiredFnSlugs) {
+            const sectionRegex = new RegExp(
+              `\\[functions\\.${slug.replace(/-/g, '\\-')}\\][\\s\\S]*?verify_jwt\\s*=\\s*false`,
+              'm'
+            );
+            if (!sectionRegex.test(configToml)) {
+              console.error(`ERROR: supabase/config.toml must set verify_jwt = false under [functions.${slug}].`);
+              process.exit(1);
+            }
+          }
+
+          // Static SQL safety audit: reject destructive reset/drop-table/truncate commands
+          // (allows non-destructive "alter publication ... drop table ..." statements)
+          const destructivePatterns = [
+            { label: 'DROP TABLE', regex: /(?:^|;)\s*drop\s+table\b/im },
+            { label: 'DROP SCHEMA', regex: /(?:^|;)\s*drop\s+schema\b/im },
+            { label: 'DROP DATABASE', regex: /(?:^|;)\s*drop\s+database\b/im },
+            { label: 'TRUNCATE TABLE', regex: /(?:^|;)\s*truncate\s+(?:table\s+)?public\./im },
+            { label: 'DB RESET', regex: /\bsupabase\s+db\s+reset\b/i },
+          ];
+
+          for (const sqlPath of requiredFiles.slice(0, 2)) {
+            const rawSql = fs.readFileSync(sqlPath, 'utf8');
+            const strippedSql = rawSql
+              .replace(/\/\*[\s\S]*?\*\//g, ' ')
+              .split('\n')
+              .map((line) => line.replace(/--.*$/, ''))
+              .join('\n');
+
+            for (const rule of destructivePatterns) {
+              if (rule.regex.test(strippedSql)) {
+                console.error(`ERROR: Blocked destructive SQL (${rule.label}) detected in ${sqlPath}.`);
+                process.exit(1);
+              }
+            }
+          }
+
+          console.log('Pre-flight validation passed: secrets present, all 3 Edge Functions & config.toml verified, and v5/v6 SQL passed non-destructive safety checks.');
+          EOF
+
+      - name: Verify live Supabase project & base Spice Garden schema compatibility
+        id: check_project
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+        run: |
+          node <<'EOF'
+          const token = process.env.SUPABASE_ACCESS_TOKEN.trim();
+          const projectRef = process.env.SUPABASE_PROJECT_REF.trim();
+          const apiBase = `https://api.supabase.com/v1/projects/${projectRef}`;
+
+          async function runSql(query) {
+            const res = await fetch(`${apiBase}/database/query`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ query }),
+            });
+            const text = await res.text();
+            let parsed;
+            try {
+              parsed = text ? JSON.parse(text) : null;
+            } catch {
+              throw new Error(`Management API returned non-JSON response (HTTP ${res.status}): ${text.slice(0, 400)}`);
+            }
+            if (!res.ok) {
+              const msg = (parsed && (parsed.message || parsed.error || parsed.msg)) || text.slice(0, 400);
+              throw new Error(`Management API SQL query failed (HTTP ${res.status}): ${msg}`);
+            }
+            if (!Array.isArray(parsed)) {
+              throw new Error(`Management API returned unexpected payload instead of row array: ${JSON.stringify(parsed).slice(0, 400)}`);
+            }
+            return parsed;
+          }
+
+          (async () => {
+            // 1. Verify Management API authorization & project health
+            const projRes = await fetch(apiBase, {
+              headers: { Authorization: `Bearer ${token}` },
+            });
+            const projText = await projRes.text();
+            if (!projRes.ok) {
+              console.error(`ERROR: Unable to access target Supabase project via Management API (HTTP ${projRes.status}). Check SUPABASE_ACCESS_TOKEN and SUPABASE_PROJECT_REF.`);
+              process.exit(1);
+            }
+            const proj = JSON.parse(projText);
+            console.log(`Connected to Supabase project (region: ${proj.region || 'unknown'}, status: ${proj.status || 'unknown'}).`);
+
+            // 2. Verify prerequisite Spice Garden tables from schema/v3/v4 exist
+            const rows = await runSql(`
+              select
+                to_regclass('public.restaurant_settings') is not null as has_restaurant_settings,
+                to_regclass('public.staff_credentials') is not null as has_staff_credentials,
+                to_regclass('public.staff_sessions') is not null as has_staff_sessions,
+                to_regclass('public.staff_login_attempts') is not null as has_staff_login_attempts,
+                to_regclass('public.owner_profiles') is not null as has_owner_profiles,
+                to_regclass('public.staff') is not null as has_staff,
+                to_regclass('public.audit_logs') is not null as has_audit_logs,
+                exists (
+                  select 1 from public.restaurant_settings where lower(slug) = 'spice-garden'
+                ) as has_spice_garden_row;
+            `);
+
+            const check = rows[0];
+            if (!check) {
+              console.error('ERROR: Prerequisite schema check returned empty result.');
+              process.exit(1);
+            }
+
+            const missing = Object.entries(check)
+              .filter(([, ok]) => ok !== true)
+              .map(([k]) => k);
+
+            if (missing.length > 0) {
+              console.error(`ERROR: Target database is missing prerequisite Spice Garden schema objects: ${missing.join(', ')}. Apply base schema / v3 / v4 before running v5 and v6.`);
+              process.exit(1);
+            }
+
+            console.log('Prerequisite Spice Garden schema check passed (all required tables and spice-garden record exist).');
+          })().catch((err) => {
+            console.error(`ERROR: ${err.message}`);
+            process.exit(1);
+          });
+          EOF
+
+      - name: Check & apply Migration v5 (20261128_v5_staff_pin_auth_fix.sql)
+        id: migrate_v5
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          node <<'EOF'
+          const fs = require('node:fs');
+          const token = process.env.SUPABASE_ACCESS_TOKEN.trim();
+          const projectRef = process.env.SUPABASE_PROJECT_REF.trim();
+          const dryRun = String(process.env.DRY_RUN || 'false') === 'true';
+          const apiBase = `https://api.supabase.com/v1/projects/${projectRef}`;
+          const sqlFile = 'supabase/migrations/20261128_v5_staff_pin_auth_fix.sql';
+
+          function writeOutput(key, value) {
+            if (process.env.GITHUB_OUTPUT) {
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, `${key}=${value}\n`);
+            }
+          }
+
+          async function runSql(query) {
+            const res = await fetch(`${apiBase}/database/query`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ query }),
+            });
+            const text = await res.text();
+            let parsed;
+            try {
+              parsed = text ? JSON.parse(text) : null;
+            } catch {
+              throw new Error(`Management API returned non-JSON response (HTTP ${res.status}): ${text.slice(0, 500)}`);
+            }
+            if (!res.ok) {
+              const msg = (parsed && (parsed.message || parsed.error || parsed.msg)) || text.slice(0, 500);
+              throw new Error(`Management API SQL error (HTTP ${res.status}): ${msg}`);
+            }
+            if (!Array.isArray(parsed)) {
+              throw new Error(`Management API returned non-array payload: ${JSON.stringify(parsed).slice(0, 500)}`);
+            }
+            return parsed;
+          }
+
+          const V5_CHECK_SQL = `
+            with expected_rpcs(sig) as (
+              values
+                ('public.rpc_admin_list_staff_credentials(text)'),
+                ('public.rpc_admin_set_staff_pin(text, text, text, text)'),
+                ('public.rpc_admin_reset_staff_pin(text, text, text)'),
+                ('public.rpc_admin_toggle_staff_access(text, text, boolean, text)'),
+                ('public.rpc_admin_revoke_staff_sessions(text, text, text)'),
+                ('public.rpc_verify_staff_pin(text, text, text, text, text, text, text)'),
+                ('public.rpc_validate_staff_session(text, text, text)'),
+                ('public.rpc_end_terminal_session(text)')
+            ),
+            rpc_audit as (
+              select
+                e.sig,
+                to_regprocedure(e.sig) as proc_oid
+              from expected_rpcs e
+            )
+            select
+              coalesce((
+                select c.is_nullable = 'YES'
+                from information_schema.columns c
+                where c.table_schema = 'public'
+                  and c.table_name = 'staff_credentials'
+                  and c.column_name = 'pin_hash'
+              ), false) as pin_hash_nullable,
+              exists (
+                select 1
+                from information_schema.columns c
+                where c.table_schema = 'public'
+                  and c.table_name = 'staff_credentials_safe'
+                  and c.column_name = 'configured'
+              ) as safe_view_has_configured,
+              (
+                select count(*) = 8
+                from rpc_audit ra
+                join pg_proc p on p.oid = ra.proc_oid
+                where array_to_string(coalesce(p.proconfig, array[]::text[]), ',') ilike '%extensions%'
+                  and not has_function_privilege('anon', p.oid, 'EXECUTE')
+                  and not has_function_privilege('authenticated', p.oid, 'EXECUTE')
+              ) as v5_rpcs_hardened,
+              (
+                to_regprocedure('public.rpc_verify_staff_pin(text, text, text, text, uuid, text)') is null
+                and to_regprocedure('public.rpc_verify_staff_pin(text, text, text, text, uuid, text, text)') is null
+                and to_regprocedure('public.rpc_update_role_pin(text, text, text)') is null
+                and to_regprocedure('public.rpc_toggle_role_pin(text, text, boolean)') is null
+              ) as legacy_overloads_removed,
+              not exists (
+                select 1
+                from pg_publication_tables
+                where pubname = 'supabase_realtime'
+                  and schemaname = 'public'
+                  and tablename = 'staff_credentials'
+              ) as staff_credentials_not_realtime;
+          `;
+
+          function failedMarkers(row) {
+            if (!row) return ['empty_check_result'];
+            return Object.entries(row)
+              .filter(([, ok]) => ok !== true)
+              .map(([k]) => k);
+          }
+
+          (async () => {
+            const beforeRows = await runSql(V5_CHECK_SQL);
+            const beforeMissing = failedMarkers(beforeRows[0]);
+
+            if (beforeMissing.length === 0) {
+              console.log('Migration v5 is already applied and verified on live database — skipping duplicate execution.');
+              writeOutput('status', 'already_applied');
+              return;
+            }
+
+            console.log(`Migration v5 not yet fully applied (pending markers: ${beforeMissing.join(', ')}).`);
+
+            if (dryRun) {
+              console.log('DRY RUN enabled — skipping execution of Migration v5.');
+              writeOutput('status', 'pending_dry_run');
+              return;
+            }
+
+            console.log(`Applying ${sqlFile} via Supabase Management API...`);
+            const sql = fs.readFileSync(sqlFile, 'utf8');
+            await runSql(sql);
+
+            // Explicitly verify v5 took effect in live PostgreSQL catalog
+            const afterRows = await runSql(V5_CHECK_SQL);
+            const afterMissing = failedMarkers(afterRows[0]);
+            if (afterMissing.length > 0) {
+              console.error(`ERROR: Migration v5 executed but post-apply verification failed for: ${afterMissing.join(', ')}. Stopping immediately.`);
+              process.exit(1);
+            }
+
+            console.log('Migration v5 applied and verified successfully.');
+            writeOutput('status', 'applied');
+          })().catch((err) => {
+            console.error(`ERROR during Migration v5: ${err.message}`);
+            process.exit(1);
+          });
+          EOF
+
+      - name: Check & apply Migration v6 (20261128_v6_owner_auth_and_recovery_hardening.sql)
+        id: migrate_v6
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          node <<'EOF'
+          const fs = require('node:fs');
+          const token = process.env.SUPABASE_ACCESS_TOKEN.trim();
+          const projectRef = process.env.SUPABASE_PROJECT_REF.trim();
+          const dryRun = String(process.env.DRY_RUN || 'false') === 'true';
+          const apiBase = `https://api.supabase.com/v1/projects/${projectRef}`;
+          const sqlFile = 'supabase/migrations/20261128_v6_owner_auth_and_recovery_hardening.sql';
+
+          function writeOutput(key, value) {
+            if (process.env.GITHUB_OUTPUT) {
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, `${key}=${value}\n`);
+            }
+          }
+
+          async function runSql(query) {
+            const res = await fetch(`${apiBase}/database/query`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ query }),
+            });
+            const text = await res.text();
+            let parsed;
+            try {
+              parsed = text ? JSON.parse(text) : null;
+            } catch {
+              throw new Error(`Management API returned non-JSON response (HTTP ${res.status}): ${text.slice(0, 500)}`);
+            }
+            if (!res.ok) {
+              const msg = (parsed && (parsed.message || parsed.error || parsed.msg)) || text.slice(0, 500);
+              throw new Error(`Management API SQL error (HTTP ${res.status}): ${msg}`);
+            }
+            if (!Array.isArray(parsed)) {
+              throw new Error(`Management API returned non-array payload: ${JSON.stringify(parsed).slice(0, 500)}`);
+            }
+            return parsed;
+          }
+
+          const V6_CHECK_SQL = `
+            select
+              exists (
+                select 1
+                from pg_proc p
+                where p.oid = to_regprocedure('public.rpc_get_owner_auth_record(text)')
+                  and array_to_string(coalesce(p.proconfig, array[]::text[]), ',') ilike '%extensions%'
+                  and not has_function_privilege('anon', p.oid, 'EXECUTE')
+                  and not has_function_privilege('authenticated', p.oid, 'EXECUTE')
+              ) as owner_auth_rpc_hardened,
+              exists (
+                select 1
+                from pg_class c
+                join pg_namespace n on n.oid = c.relnamespace
+                where n.nspname = 'public'
+                  and c.relname = 'owner_login_attempts'
+                  and c.relrowsecurity = true
+              ) as owner_login_attempts_rls,
+              (
+                has_table_privilege('authenticated', 'public.owner_profiles', 'SELECT')
+                and not has_table_privilege('authenticated', 'public.owner_profiles', 'INSERT')
+                and not has_table_privilege('authenticated', 'public.owner_profiles', 'UPDATE')
+                and not has_table_privilege('authenticated', 'public.owner_profiles', 'DELETE')
+                and not has_table_privilege('anon', 'public.owner_profiles', 'SELECT')
+                and not has_table_privilege('anon', 'public.owner_profiles', 'INSERT')
+                and not has_table_privilege('anon', 'public.owner_profiles', 'UPDATE')
+                and not has_table_privilege('anon', 'public.owner_profiles', 'DELETE')
+              ) as owner_profiles_privileges_hardened,
+              not exists (
+                select 1
+                from pg_publication_tables
+                where pubname = 'supabase_realtime'
+                  and schemaname = 'public'
+                  and tablename = 'owner_profiles'
+              ) as owner_profiles_not_realtime,
+              (
+                to_regprocedure('public.rpc_get_owner_registration_status(text)') is not null
+                and pg_get_functiondef(to_regprocedure('public.rpc_get_owner_registration_status(text)')) ilike '%auth.users%'
+              ) as status_rpc_checks_auth_users,
+              (
+                to_regprocedure('public.rpc_claim_restaurant_owner(text, uuid, text, text, text)') is not null
+                and pg_get_functiondef(to_regprocedure('public.rpc_claim_restaurant_owner(text, uuid, text, text, text)'))
+                    ilike '%An owner account is already registered for this restaurant. Please sign in using your existing credentials.%'
+              ) as claim_rpc_standardized;
+          `;
+
+          function failedMarkers(row) {
+            if (!row) return ['empty_check_result'];
+            return Object.entries(row)
+              .filter(([, ok]) => ok !== true)
+              .map(([k]) => k);
+          }
+
+          (async () => {
+            const beforeRows = await runSql(V6_CHECK_SQL);
+            const beforeMissing = failedMarkers(beforeRows[0]);
+
+            if (beforeMissing.length === 0) {
+              console.log('Migration v6 is already applied and verified on live database — skipping duplicate execution.');
+              writeOutput('status', 'already_applied');
+              return;
+            }
+
+            console.log(`Migration v6 not yet fully applied (pending markers: ${beforeMissing.join(', ')}).`);
+
+            if (dryRun) {
+              console.log('DRY RUN enabled — skipping execution of Migration v6.');
+              writeOutput('status', 'pending_dry_run');
+              return;
+            }
+
+            console.log(`Applying ${sqlFile} via Supabase Management API...`);
+            const sql = fs.readFileSync(sqlFile, 'utf8');
+            await runSql(sql);
+
+            // Explicitly verify v6 took effect in live PostgreSQL catalog
+            const afterRows = await runSql(V6_CHECK_SQL);
+            const afterMissing = failedMarkers(afterRows[0]);
+            if (afterMissing.length > 0) {
+              console.error(`ERROR: Migration v6 executed but post-apply verification failed for: ${afterMissing.join(', ')}. Stopping immediately.`);
+              process.exit(1);
+            }
+
+            console.log('Migration v6 applied and verified successfully.');
+            writeOutput('status', 'applied');
+          })().catch((err) => {
+            console.error(`ERROR during Migration v6: ${err.message}`);
+            process.exit(1);
+          });
+          EOF
+
+      - name: Setup official Supabase CLI
+        uses: supabase/setup-cli@v3
+        with:
+          version: latest
+
+      - name: Deploy Edge Functions (owner-auth, staff-pin-login, manage-staff-credentials)
+        id: deploy_functions
+        if: ${{ !inputs.dry_run }}
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+        run: |
+          set -euo pipefail
+          echo "Deploying owner-auth..."
+          supabase functions deploy owner-auth --project-ref "$SUPABASE_PROJECT_REF" --no-verify-jwt
+
+          echo "Deploying staff-pin-login..."
+          supabase functions deploy staff-pin-login --project-ref "$SUPABASE_PROJECT_REF" --no-verify-jwt
+
+          echo "Deploying manage-staff-credentials..."
+          supabase functions deploy manage-staff-credentials --project-ref "$SUPABASE_PROJECT_REF" --no-verify-jwt
+
+      - name: Verify live migrations, deployed Edge Functions & JWT gateway config
+        id: verify_live
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          V5_STATUS: ${{ steps.migrate_v5.outputs.status }}
+          V6_STATUS: ${{ steps.migrate_v6.outputs.status }}
+        run: |
+          node <<'EOF'
+          const fs = require('node:fs');
+          const token = process.env.SUPABASE_ACCESS_TOKEN.trim();
+          const projectRef = process.env.SUPABASE_PROJECT_REF.trim();
+          const dryRun = String(process.env.DRY_RUN || 'false') === 'true';
+          const apiBase = `https://api.supabase.com/v1/projects/${projectRef}`;
+          const fnBase = `https://${projectRef}.supabase.co/functions/v1`;
+
+          const targetFunctions = [
+            'owner-auth',
+            'staff-pin-login',
+            'manage-staff-credentials',
+          ];
+
+          async function runSql(query) {
+            const res = await fetch(`${apiBase}/database/query`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ query }),
+            });
+            const text = await res.text();
+            const parsed = text ? JSON.parse(text) : null;
+            if (!res.ok || !Array.isArray(parsed)) {
+              throw new Error(`Verification SQL failed (HTTP ${res.status}): ${text.slice(0, 400)}`);
+            }
+            return parsed;
+          }
+
+          (async () => {
+            // 1. Live non-destructive database data-preservation & migration confirmation
+            const dbRows = await runSql(`
+              select
+                (select count(*) from public.restaurant_settings where lower(slug) = 'spice-garden') as spice_garden_count,
+                (select count(*) from public.menu_items) as menu_item_count,
+                (select count(*) from public.owner_profiles) as owner_profile_count,
+                (select count(*) from public.staff_credentials) as staff_credential_rows,
+                to_regprocedure('public.rpc_admin_set_staff_pin(text, text, text, text)') is not null as v5_verified,
+                to_regprocedure('public.rpc_get_owner_auth_record(text)') is not null as v6_verified;
+            `);
+            const dbCheck = dbRows[0] || {};
+
+            // 2. Query live Supabase Management API for Edge Function deployment + verify_jwt state
+            const fnRes = await fetch(`${apiBase}/functions`, {
+              headers: { Authorization: `Bearer ${token}` },
+            });
+            const fnText = await fnRes.text();
+            if (!fnRes.ok) {
+              throw new Error(`Failed to fetch deployed Edge Functions list (HTTP ${fnRes.status}): ${fnText.slice(0, 400)}`);
+            }
+            const deployedList = JSON.parse(fnText);
+            if (!Array.isArray(deployedList)) {
+              throw new Error('Unexpected response format from /functions endpoint.');
+            }
+
+            const fnMap = new Map(deployedList.map((f) => [f.slug, f]));
+            const fnReport = [];
+            const failures = [];
+
+            if (!dryRun) {
+              if (dbCheck.v5_verified !== true) failures.push('Migration v5 verification RPC missing');
+              if (dbCheck.v6_verified !== true) failures.push('Migration v6 verification RPC missing');
+            }
+
+            for (const slug of targetFunctions) {
+              const fn = fnMap.get(slug);
+              let probeStatus = 'skipped';
+
+              if (fn) {
+                try {
+                  const optRes = await fetch(`${fnBase}/${slug}`, {
+                    method: 'OPTIONS',
+                    headers: {
+                      Origin: 'https://example.com',
+                      'Access-Control-Request-Method': 'POST',
+                    },
+                  });
+                  probeStatus = `HTTP ${optRes.status}`;
+                  if (!dryRun && (optRes.status < 200 || optRes.status >= 300)) {
+                    failures.push(`Edge Function "${slug}" OPTIONS gateway probe returned HTTP ${optRes.status}`);
+                  }
+                } catch (probeErr) {
+                  probeStatus = `error (${probeErr.message})`;
+                  if (!dryRun) {
+                    failures.push(`Edge Function "${slug}" gateway probe failed: ${probeErr.message}`);
+                  }
+                }
+              }
+
+              const deployed = Boolean(fn);
+              const active = deployed && String(fn.status || '').toUpperCase() === 'ACTIVE';
+              const verifyJwtDisabled = deployed && fn.verify_jwt === false;
+
+              if (!dryRun) {
+                if (!deployed) failures.push(`Edge Function "${slug}" is not deployed`);
+                else if (!active) failures.push(`Edge Function "${slug}" status is "${fn.status}" (expected ACTIVE)`);
+                if (deployed && !verifyJwtDisabled) {
+                  failures.push(`Edge Function "${slug}" has verify_jwt=${fn.verify_jwt} (expected false)`);
+                }
+              }
+
+              fnReport.push({
+                slug,
+                deployed,
+                status: fn ? fn.status : 'NOT_DEPLOYED',
+                version: fn ? fn.version : '-',
+                verifyJwt: fn ? String(fn.verify_jwt) : '-',
+                probeStatus,
+              });
+            }
+
+            // 3. Build clean GitHub Actions Job Summary (zero secrets, zero PII)
+            const summaryLines = [
+              `## Intrahelp Dine (Spice Garden) — Supabase Deployment Summary`,
+              '',
+              `- **Mode:** \`${dryRun ? 'dry_run (no changes made)' : 'live_deploy'}\``,
+              `- **Spice Garden record preserved:** \`${dbCheck.spice_garden_count}\` row`,
+              `- **Menu items preserved:** \`${dbCheck.menu_item_count}\` rows`,
+              `- **Owner profile records preserved:** \`${dbCheck.owner_profile_count}\` row(s)`,
+              `- **Staff credential records preserved:** \`${dbCheck.staff_credential_rows}\` row(s)`,
+              '',
+              '### Database Migrations',
+              '| Order | Migration File | Execution Status | Live Verification |',
+              '| :--- | :--- | :--- | :--- |',
+              `| 1 | \`supabase/migrations/20261128_v5_staff_pin_auth_fix.sql\` | \`${process.env.V5_STATUS || 'unknown'}\` | ${dbCheck.v5_verified ? 'PASS' : 'PENDING/FAIL'} |`,
+              `| 2 | \`supabase/migrations/20261128_v6_owner_auth_and_recovery_hardening.sql\` | \`${process.env.V6_STATUS || 'unknown'}\` | ${dbCheck.v6_verified ? 'PASS' : 'PENDING/FAIL'} |`,
+              '',
+              '### Edge Functions & Gateway JWT Configuration',
+              '| Function | Status | Version | `verify_jwt` (must be `false`) | Gateway OPTIONS Probe |',
+              '| :--- | :--- | :--- | :--- | :--- |',
+              ...fnReport.map(
+                (r) => `| \`${r.slug}\` | \`${r.status}\` | \`${r.version}\` | \`${r.verifyJwt}\` | \`${r.probeStatus}\` |`
+              ),
+              '',
+            ];
+
+            if (failures.length > 0) {
+              summaryLines.push('### Verification Failures', ...failures.map((f) => `- ${f}`), '');
+            } else if (dryRun) {
+              summaryLines.push('> Dry run completed cleanly. Re-run with `dry_run = false` to apply pending changes.', '');
+            } else {
+              summaryLines.push('> All migrations and all three Edge Functions (`verify_jwt = false`) are confirmed live on Supabase.', '');
+            }
+
+            const summaryMarkdown = summaryLines.join('\n');
+            console.log(summaryMarkdown);
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summaryMarkdown);
+            }
+
+            if (failures.length > 0) {
+              console.error('ERROR: Post-deployment verification failed:\n - ' + failures.join('\n - '));
+              process.exit(1);
+            }
+          })().catch((err) => {
+            console.error(`ERROR during post-deployment verification: ${err.message}`);
+            process.exit(1);
+          });
+          EOF

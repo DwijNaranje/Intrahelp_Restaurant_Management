@@ -1,0 +1,16 @@
+# Supabase Edge Functions gateway configuration
+# Each function performs its own strict server-side authentication/authorization:
+#   - owner-auth: public status/signup/signin/forgot_password with server-side rate limiting & DB locks
+#   - staff-pin-login: public 6-digit PIN verification & token validation with server-side rate limiting
+#   - manage-staff-credentials: verifies Owner Supabase Auth Bearer JWT explicitly via adminClient.auth.getUser(jwt)
+# Setting verify_jwt = false prevents stale browser tokens from causing opaque 401 Gateway errors
+# before function-level JSON error handling and verification execute.
+
+[functions.owner-auth]
+verify_jwt = false
+
+[functions.staff-pin-login]
+verify_jwt = false
+
+[functions.manage-staff-credentials]
+verify_jwt = false

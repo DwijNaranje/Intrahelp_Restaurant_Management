@@ -1,0 +1,6 @@
+{
+  "name": "Intrahelp Dine",
+  "description": "Your Restaurant. Digitally Connected. Digital restaurant menus, table QR ordering, WhatsApp checkout, and restaurant admin dashboard powered by Intrahelp.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,16 @@
+export type AdminTab =
+  | 'overview'
+  | 'orders'
+  | 'menu'
+  | 'categories'
+  | 'qr'
+  | 'kitchen'
+  | 'counter'
+  | 'staff-access'
+  | 'staff'
+  | 'bills'
+  | 'payments'
+  | 'waiter'
+  | 'reports'
+  | 'settings'
+  | 'onboarding';
